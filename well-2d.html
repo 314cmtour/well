@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>○</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;background:#04070b;overflow:hidden;cursor:none}
+canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const TAU = Math.PI * 2, N = 16, STEP = TAU / N, ROT = 9.6;
+const r0 = 0.2, gp = (1 - r0) / (N - 1);
+const HUES = [18, 42, 168, 204, 276, 338];
+const rnd = (a, b) => a + Math.random() * (b - a);
+let W, H, D, cx, cy, R, px;
+
+function size() {
+  D = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * D; cv.height = H * D;
+  cx = W / 2; cy = H / 2; R = Math.min(W, H) * 0.43; px = 1 / R;
+}
+addEventListener('resize', size); size();
+
+/* ---------- 音 ---------- */
+let AC = null, master, dly, revIn, muted = false, trn = 0;
+const drone = [], SEQ = [0, 5, -2, 3], PB = location.hash === '#t' ? 1 : 16;
+const droneF = st => 98 * Math.pow(2, (st + trn) / 12);
+function initAudio() {
+  if (AC) { if (AC.state !== 'running') AC.resume(); return; }
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = 0.5;
+  const comp = AC.createDynamicsCompressor();
+  master.connect(comp); comp.connect(AC.destination);
+  dly = AC.createDelay(1); dly.delayTime.value = ROT / N * 0.75;
+  const fb = AC.createGain(); fb.gain.value = 0.38;
+  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1800;
+  dly.connect(lp); lp.connect(fb); fb.connect(dly);
+  const wet = AC.createGain(); wet.gain.value = 0.3;
+  dly.connect(wet); wet.connect(master);
+  // 残響（水の底の広さ）
+  const len = AC.sampleRate * 3.4 | 0, buf = AC.createBuffer(2, len, AC.sampleRate);
+  for (let ch = 0; ch < 2; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.8); }
+  const rev = AC.createConvolver(); rev.buffer = buf;
+  revIn = AC.createGain(); revIn.gain.value = 0.45; revIn.connect(rev); rev.connect(master);
+  // 持続音（絶えない流れ）
+  const dg = AC.createGain(); dg.gain.value = 0.0001; dg.gain.setTargetAtTime(0.05, AC.currentTime, 3);
+  const dl = AC.createBiquadFilter(); dl.type = 'lowpass'; dl.frequency.value = 420;
+  dl.connect(dg); dg.connect(master); dg.connect(revIn);
+  [0, 7, 12.04].forEach(st => { const o = AC.createOscillator(); o.type = 'triangle'; o.frequency.value = droneF(st); o.connect(dl); o.start(); drone.push({ o, st }); });
+}
+function setChord(i) {
+  trn = SEQ[i];
+  if (AC) drone.forEach(d => d.o.frequency.setTargetAtTime(droneF(d.st), AC.currentTime, 0.8));
+}
+function tone(f, dur, type, vol, f2) {
+  if (!AC || AC.state !== 'running' || muted) return;
+  const t = AC.currentTime, o = AC.createOscillator(), v = AC.createGain(), lp = AC.createBiquadFilter();
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  lp.type = 'lowpass'; lp.frequency.setValueAtTime(Math.min(f * 6, 9000), t);
+  lp.frequency.exponentialRampToValueAtTime(Math.max(f * 1.5, 200), t + dur);
+  v.gain.setValueAtTime(0.0001, t);
+  v.gain.linearRampToValueAtTime(vol, t + 0.008);
+  v.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(lp); lp.connect(v); v.connect(master); v.connect(dly); v.connect(revIn);
+  o.start(t); o.stop(t + dur + 0.05);
+  if (type === 'triangle') {
+    const o2 = AC.createOscillator(), g2 = AC.createGain();
+    o2.type = 'sine'; o2.frequency.value = f * 2.003; g2.gain.value = 0.3;
+    o2.connect(g2); g2.connect(lp); o2.start(t); o2.stop(t + dur + 0.05);
+  }
+}
+const PENT = [0, 3, 5, 7, 10];
+const ringFreq = i => { const k = 15 - i; return 98 * Math.pow(2, (12 * Math.floor(k / 5) + PENT[k % 5] + trn) / 12); };
+
+/* ---------- 状態 ---------- */
+let T = 0, ph = 0, stepIdx = -1, beat = 0, bar = -1, periods = 0, wave = null;
+const ripples = [], parts = [], clips = new Map(), dust = [], queue = [];
+let nextBurst = 1.2;
+const att = { x: 0, y: 0, tx: 0, ty: 0, tr: [], idle: 0 };
+
+for (let i = 0; i < 240; i++) dust.push({ a: rnd(0, TAU), r: Math.sqrt(Math.random()) * 1.25, s: rnd(0, TAU) });
+for (let i = 0; i < 26; i++) {
+  const ring = Math.floor(Math.pow(Math.random(), 1.7) * N), step = Math.floor(rnd(0, N));
+  clips.set(ring * N + step, { ring, step, h: HUES[i % 6], born: -99, until: rnd(60, 300), level: 1 + (Math.random() * 2 | 0), flash: 0, fx: 0, fy: 0 });
+}
+
+function mkEel(n, seg, rBase, sp, dir, w, p) {
+  const pts = []; for (let i = 0; i < n; i++) pts.push({ x: rBase, y: i * seg * dir });
+  return { pts, n, seg, a: p, rBase, sp, dir, w, p, vx: 0, vy: 0 };
+}
+const eels = [mkEel(72, 0.0115, 0.55, 0.13, 1, 0.03, 0.3), mkEel(72, 0.009, 0.8, 0.1, -1, 0.023, 2.4)];
+const elvers = [];
+for (let i = 0; i < 30; i++) {
+  const pts = []; const x = rnd(-1, 1), y = rnd(-1, 1);
+  for (let k = 0; k < 7; k++) pts.push({ x, y });
+  elvers.push({ pts, e: i % 2, k: 14 + (i * 7) % 50, s: rnd(0, TAU), o: rnd(0.03, 0.11) });
+}
+
+function drop(x, y) {
+  const h = HUES[Math.random() * 6 | 0];
+  ripples.push({ x, y, t: T, h, big: 1 });
+  parts.push({ x, y, vx: rnd(-0.03, 0.03), vy: rnd(-0.03, 0.03), h, born: T, life: rnd(14, 26), tr: [], s: rnd(0, 99), car: 0 });
+  att.tx = x; att.ty = y; att.idle = 0;
+  tone(ringFreq(Math.random() * 5 | 0) * 2, 0.16, 'sine', 0.035);
+}
+
+function chain(pts, seg) {
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i]; let dx = b.x - a.x, dy = b.y - a.y; const d = Math.hypot(dx, dy) || 1e-6;
+    b.x = a.x + dx / d * seg; b.y = a.y + dy / d * seg;
+  }
+}
+
+/* ---------- 更新 ---------- */
+function update(dt) {
+  T += dt;
+  const prev = ph, dph = dt * TAU / ROT;
+  ph = (ph + dph) % TAU;
+  beat *= Math.exp(-dt * 4);
+
+  const s = Math.floor(ph / STEP);
+  if (s !== stepIdx) {
+    stepIdx = s;
+    if (s === 0) {
+      bar++;
+      if (bar % 4 === 0) setChord((bar / 4 | 0) % 4);
+      if (bar > 0 && bar % PB === 0) { periods++; wave = { t: T }; tone(ringFreq(15) / 2, 4, 'triangle', 0.2); tone(ringFreq(3), 3, 'sine', 0.05); }
+    }
+    const hit = [];
+    clips.forEach(c => { if (c.step === s) { c.flash = 1; hit.push(c); } });
+    hit.sort((a, b) => b.level - a.level).slice(0, 5).forEach(c => tone(ringFreq(c.ring), 1.1, 'triangle', 0.055 + 0.018 * c.level));
+    if (s % 4 === 0) { beat = s === 0 ? 1 : 0.6; tone((s === 0 ? 98 : 73.4) * Math.pow(2, trn / 12), 0.55, 'sine', s === 0 ? 0.22 : 0.12, 40); }
+  }
+
+  // 着想は群れで降る
+  if (T > nextBurst) {
+    const n = Math.random() < 0.45 ? 1 + (Math.random() * 2 | 0) : 3 + (Math.random() * 4 | 0);
+    const a = rnd(0, TAU), r = Math.sqrt(Math.random()) * 1.05, bx = Math.cos(a) * r, by = Math.sin(a) * r;
+    let t = T;
+    for (let k = 0; k < n; k++) { queue.push({ t, x: bx + rnd(-0.2, 0.2), y: by + rnd(-0.2, 0.2) }); t += rnd(0.1, 0.42); }
+    nextBurst = T + rnd(2.5, 9);
+  }
+  for (let i = queue.length - 1; i >= 0; i--) if (queue[i].t <= T) { drop(queue[i].x, queue[i].y); queue.splice(i, 1); }
+
+  // うなぎ
+  for (const e of eels) {
+    e.a += e.dir * e.sp * dt;
+    const r = e.rBase + 0.2 * Math.sin(T * 0.13 + e.p) + 0.07 * Math.sin(T * 0.41 + e.p * 2);
+    const hx = Math.cos(e.a) * r, hy = Math.sin(e.a) * r, h = e.pts[0];
+    e.vx = (hx - h.x) / dt; e.vy = (hy - h.y) / dt; h.x = hx; h.y = hy;
+    chain(e.pts, e.seg);
+  }
+  for (const v of elvers) {
+    const tp = eels[v.e].pts[v.k], h = v.pts[0];
+    const tx = tp.x + Math.cos(T * 0.9 + v.s) * v.o, ty = tp.y + Math.sin(T * 1.1 + v.s * 1.7) * v.o;
+    const k = 1 - Math.exp(-dt * 1.4);
+    h.x += (tx - h.x) * k; h.y += (ty - h.y) * k;
+    chain(v.pts, 0.007);
+  }
+
+  // 着想の粒
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i], age = T - p.born;
+    p.vx += (Math.sin(T * 1.3 + p.s * 7) + Math.sin(T * 2.9 + p.s * 3)) * 0.03 * dt - p.y * 0.012 * dt;
+    p.vy += (Math.cos(T * 1.1 + p.s * 5) + Math.sin(T * 2.3 + p.s * 2)) * 0.03 * dt + p.x * 0.012 * dt;
+    p.car *= Math.exp(-dt * 1.5);
+    for (const e of eels) for (let k = 0; k < e.n; k += 6) {
+      const q = e.pts[k];
+      if (Math.hypot(q.x - p.x, q.y - p.y) < 0.07) {
+        const b = 1 - Math.exp(-dt * 3);
+        p.vx += (e.vx * 0.9 - p.vx) * b; p.vy += (e.vy * 0.9 - p.vy) * b;
+        p.car = 1; p.life += dt * 0.8; break;
+      }
+    }
+    const dmp = Math.exp(-dt * 0.8); p.vx *= dmp; p.vy *= dmp;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.tr.push(p.x, p.y); if (p.tr.length > 28) p.tr.splice(0, 2);
+
+    const rr = Math.hypot(p.x, p.y), pp = (Math.atan2(p.y, p.x) + Math.PI / 2 + TAU) % TAU;
+    const crossed = ((pp - prev + TAU) % TAU) < dph;
+    if (crossed && age > 2.5 && rr > r0 - gp / 2 && rr < 1 + gp / 2 && Math.random() < (p.car > 0.3 ? 0.75 : 0.28)) {
+      const ring = Math.max(0, Math.min(N - 1, Math.round((rr - r0) / gp))), step = Math.floor(pp / STEP) % N, key = ring * N + step;
+      const c = clips.get(key);
+      if (c) { c.level = Math.min(c.level + 1, 4); c.until += 60; c.flash = 1; c.born = T; c.fx = p.x; c.fy = p.y; }
+      else clips.set(key, { ring, step, h: p.h, born: T, until: T + rnd(150, 320), level: 1, flash: 1, fx: p.x, fy: p.y });
+      tone(ringFreq(ring) * 2, 0.25, 'sine', 0.06);
+      parts.splice(i, 1); continue;
+    }
+    if (age > p.life) parts.splice(i, 1);
+  }
+
+  const wr = wave ? (T - wave.t) * 0.45 : -1;
+  if (wave && wr > 1.5) wave = null;
+  clips.forEach((c, k) => {
+    c.flash *= Math.exp(-dt * 5);
+    if (wr > 0 && Math.abs(r0 + c.ring * gp - wr) < gp * 0.6) c.flash = Math.max(c.flash, 0.9);
+    if (T > c.until) clips.delete(k);
+  });
+  for (let i = ripples.length - 1; i >= 0; i--) if (T - ripples[i].t > 3.6) ripples.splice(i, 1);
+  for (const d of dust) d.a += 0.004 * dt;
+
+  // 注意の光：新しい雫へ跳ぶ
+  att.idle += dt;
+  if (att.idle > 3.5) { att.tx = Math.cos(T * 0.23) * 0.35; att.ty = Math.sin(T * 0.31) * 0.35; }
+  const k = 1 - Math.exp(-dt * (att.idle > 3.5 ? 0.6 : 10));
+  att.x += (att.tx - att.x) * k; att.y += (att.ty - att.y) * k;
+  att.tr.push(att.x, att.y); if (att.tr.length > 90) att.tr.splice(0, 2);
+}
+
+/* ---------- 描画 ---------- */
+function drawEel(e) {
+  const P = [];
+  for (let i = 0; i < e.n; i++) {
+    const a = e.pts[Math.max(0, i - 1)], b = e.pts[Math.min(e.n - 1, i + 1)];
+    let nx = -(b.y - a.y), ny = b.x - a.x; const d = Math.hypot(nx, ny) || 1e-6; nx /= d; ny /= d;
+    const u = i / (e.n - 1), amp = e.w * 0.55 * (0.15 + u) * Math.sin(i * 0.33 - T * 3.4 + e.p);
+    P.push(e.pts[i].x + nx * amp, e.pts[i].y + ny * amp);
+  }
+  g.lineCap = 'round';
+  for (let pass = 0; pass < 2; pass++) {
+    g.strokeStyle = pass ? 'rgba(110,146,158,0.3)' : 'rgba(27,46,58,0.95)';
+    for (let i = 0; i < e.n - 1; i++) {
+      const u = i / (e.n - 1);
+      const w = e.w * (u < 0.06 ? 0.62 + u / 0.06 * 0.38 : 1 - Math.pow((u - 0.06) / 0.94, 1.5) * 0.9);
+      g.lineWidth = pass ? w * 0.26 : w;
+      if (pass) {
+        const since = (ph - (Math.atan2(P[i * 2 + 1], P[i * 2]) + Math.PI / 2 + TAU) % TAU + TAU) % TAU;
+        g.strokeStyle = `rgba(150,196,204,${(0.16 + 0.6 * Math.exp(-since * 2.2)).toFixed(3)})`;
+      }
+      g.beginPath(); g.moveTo(P[i * 2], P[i * 2 + 1]); g.lineTo(P[i * 2 + 2], P[i * 2 + 3]); g.stroke();
+    }
+  }
+}
+
+function draw() {
+  g.setTransform(D, 0, 0, D, 0, 0);
+  g.globalCompositeOperation = 'source-over';
+  g.fillStyle = '#04070b'; g.fillRect(0, 0, W, H);
+  g.setTransform(D * R, 0, 0, D * R, D * cx, D * cy);
+  const big = Math.hypot(W, H) / R;
+  const sa = ph - Math.PI / 2;
+
+  let gr = g.createRadialGradient(0, 0, 0, 0, 0, 1.3);
+  gr.addColorStop(0, 'rgba(18,34,48,0.75)'); gr.addColorStop(1, 'rgba(4,7,11,0)');
+  g.fillStyle = gr; g.fillRect(-big, -big, big * 2, big * 2);
+
+  // 深みを泳ぐもの
+  g.lineCap = 'round'; g.strokeStyle = 'rgba(64,96,110,0.5)'; g.lineWidth = 0.0045;
+  for (const v of elvers) { g.beginPath(); g.moveTo(v.pts[0].x, v.pts[0].y); for (let i = 1; i < 7; i++) g.lineTo(v.pts[i].x, v.pts[i].y); g.stroke(); }
+  drawEel(eels[1]); drawEel(eels[0]);
+
+  // 掃引の残光
+  if (g.createConicGradient) {
+    const span = 0.8, cg = g.createConicGradient(sa - span, 0, 0), f = span / TAU;
+    cg.addColorStop(0, 'rgba(150,200,215,0)'); cg.addColorStop(f, 'rgba(150,200,215,0.085)');
+    cg.addColorStop(Math.min(1, f + 0.0005), 'rgba(150,200,215,0)'); cg.addColorStop(1, 'rgba(150,200,215,0)');
+    g.fillStyle = cg; g.beginPath(); g.arc(0, 0, 1 + gp, 0, TAU); g.arc(0, 0, r0 - gp, 0, TAU, true); g.fill();
+  }
+
+  // 年輪と目盛り
+  g.lineCap = 'butt'; g.lineWidth = px;
+  g.strokeStyle = 'rgba(150,182,194,0.075)';
+  for (let i = 0; i < N; i++) { g.beginPath(); g.arc(0, 0, r0 + i * gp, 0, TAU); g.stroke(); }
+  for (let i = 0; i < N; i++) {
+    const a = i * STEP - Math.PI / 2, l = i % 4 ? 0.014 : 0.034, c = Math.cos(a), s = Math.sin(a), b = 1 + gp * 1.55;
+    g.strokeStyle = i % 4 ? 'rgba(150,182,194,0.25)' : 'rgba(200,220,228,0.5)';
+    g.beginPath(); g.moveTo(c * b, s * b); g.lineTo(c * (b + l), s * (b + l)); g.stroke();
+  }
+  g.strokeStyle = 'rgba(232,170,92,0.5)'; g.lineWidth = px * 1.5;
+  const pf = ((Math.max(bar, 0) % PB) + ph / TAU) / PB;
+  g.beginPath(); g.arc(0, 0, 1 + gp, -Math.PI / 2, -Math.PI / 2 + pf * TAU); g.stroke();
+  g.fillStyle = 'rgba(232,170,92,0.75)';
+  for (let i = 0; i < Math.min(periods, 16); i++) { const a = i * STEP - Math.PI / 2, b = 1 + gp * 2.6, q = px * 3; g.fillRect(Math.cos(a) * b - q / 2, Math.sin(a) * b - q / 2, q, q); }
+  if (wave) { const wr = (T - wave.t) * 0.45; g.strokeStyle = `rgba(255,190,110,${(0.6 * Math.max(0, 1 - wr / 1.5)).toFixed(3)})`; g.lineWidth = px * 2; g.beginPath(); g.arc(0, 0, wr, 0, TAU); g.stroke(); }
+
+  g.globalCompositeOperation = 'lighter';
+
+  // 蓄光の粉
+  for (const d of dust) {
+    const pa = ((d.a % TAU) + TAU) % TAU, since = (ph - pa + TAU) % TAU;
+    const al = 0.05 + 0.6 * Math.exp(-since * 2.4) + 0.03 * Math.sin(T * 0.8 + d.s);
+    g.fillStyle = `rgba(190,225,215,${al.toFixed(3)})`;
+    const a = pa - Math.PI / 2, s = px * 1.3;
+    g.fillRect(Math.cos(a) * d.r - s / 2, Math.sin(a) * d.r - s / 2, s, s);
+  }
+
+  // 炉
+  const cr = r0 * 0.78;
+  gr = g.createRadialGradient(0, 0, 0, 0, 0, cr);
+  gr.addColorStop(0, `rgba(255,170,80,${0.16 + 0.34 * beat})`); gr.addColorStop(0.5, `rgba(220,90,30,${0.06 + 0.12 * beat})`); gr.addColorStop(1, 'rgba(200,60,20,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(0, 0, cr, 0, TAU); g.fill();
+
+  // 定着した着想（クリップ）
+  g.lineCap = 'butt';
+  clips.forEach(c => {
+    const r = r0 + c.ring * gp, a0 = c.step * STEP - Math.PI / 2, pad = px * 1.6 / r;
+    const fade = Math.min(1, (c.until - T) / 10), grow = Math.min(1, (T - c.born) / 0.35);
+    const al = (0.3 + 0.07 * c.level + 0.55 * c.flash) * fade;
+    g.strokeStyle = `hsla(${c.h},${55 + 25 * c.flash}%,${46 + 26 * c.flash}%,${al.toFixed(3)})`;
+    g.lineWidth = gp * (0.4 + 0.06 * c.level) * (0.3 + 0.7 * grow);
+    g.beginPath(); g.arc(0, 0, r, a0 + pad, a0 + STEP - pad); g.stroke();
+    if (c.flash > 0.05) { g.strokeStyle = `hsla(${c.h},80%,60%,${(0.22 * c.flash * fade).toFixed(3)})`; g.lineWidth = gp * 1.25; g.stroke(); }
+    const sn = T - c.born;
+    if (sn < 0.6) {
+      const am = a0 + STEP / 2;
+      g.strokeStyle = `hsla(${c.h},80%,75%,${(0.7 * (1 - sn / 0.6)).toFixed(3)})`; g.lineWidth = px;
+      g.beginPath(); g.moveTo(c.fx, c.fy); g.lineTo(Math.cos(am) * r, Math.sin(am) * r); g.stroke();
+    }
+  });
+
+  // 波紋
+  for (const w of ripples) {
+    const age = T - w.t, f = 1 - age / 3.6;
+    g.lineWidth = px * 1.2;
+    for (let k = 0; k < 2; k++) {
+      const rr = age * 0.11 - k * 0.035; if (rr <= 0) continue;
+      g.strokeStyle = `hsla(${w.h},70%,72%,${(f * f * (k ? 0.22 : 0.5)).toFixed(3)})`;
+      g.beginPath(); g.arc(w.x, w.y, rr, 0, TAU); g.stroke();
+    }
+  }
+
+  // 漂う着想
+  g.lineCap = 'round';
+  for (const p of parts) {
+    const age = T - p.born, al = Math.min(1, age / 0.5) * Math.min(1, (p.life - age) / 4);
+    if (al <= 0) continue;
+    g.strokeStyle = `hsla(${p.h},85%,65%,${(al * 0.3).toFixed(3)})`; g.lineWidth = px * 1.2;
+    g.beginPath(); g.moveTo(p.tr[0], p.tr[1]); for (let i = 2; i < p.tr.length; i += 2) g.lineTo(p.tr[i], p.tr[i + 1]); g.stroke();
+    g.fillStyle = `hsla(${p.h},85%,62%,${(al * 0.16).toFixed(3)})`; g.beginPath(); g.arc(p.x, p.y, px * (7 + 4 * p.car), 0, TAU); g.fill();
+    g.fillStyle = `hsla(${p.h},90%,74%,${al.toFixed(3)})`; g.beginPath(); g.arc(p.x, p.y, px * 2.1, 0, TAU); g.fill();
+  }
+
+  // 掃引線
+  const c = Math.cos(sa), s = Math.sin(sa);
+  g.strokeStyle = 'rgba(225,240,245,0.55)'; g.lineWidth = px;
+  g.beginPath(); g.moveTo(c * (r0 - gp), s * (r0 - gp)); g.lineTo(c * (1 + gp * 1.5), s * (1 + gp * 1.5)); g.stroke();
+
+  // 注意の光と糸
+  const tr = att.tr, n = tr.length / 2;
+  g.lineWidth = px * 0.9;
+  for (let i = 1; i < n; i++) {
+    g.strokeStyle = `rgba(235,240,255,${(0.35 * i / n).toFixed(3)})`;
+    g.beginPath(); g.moveTo(tr[i * 2 - 2], tr[i * 2 - 1]); g.lineTo(tr[i * 2], tr[i * 2 + 1]); g.stroke();
+  }
+  gr = g.createRadialGradient(att.x, att.y, 0, att.x, att.y, 0.05);
+  gr.addColorStop(0, 'rgba(255,255,255,0.9)'); gr.addColorStop(0.15, 'rgba(230,240,255,0.3)'); gr.addColorStop(1, 'rgba(200,220,255,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(att.x, att.y, 0.05, 0, TAU); g.fill();
+
+  // 周辺減光
+  g.globalCompositeOperation = 'source-over';
+  gr = g.createRadialGradient(0, 0, 1.0, 0, 0, Math.max(1.7, big * 0.55));
+  gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,0.7)');
+  g.fillStyle = gr; g.fillRect(-big, -big, big * 2, big * 2);
+
+  // 音が眠っている印
+  if (!AC || AC.state !== 'running' || muted) {
+    g.setTransform(D, 0, 0, D, 0, 0);
+    const x = W - 34, y = H - 30;
+    g.strokeStyle = `rgba(200,220,228,${(0.3 + 0.25 * Math.sin(T * 2.4)).toFixed(3)})`; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(x, y - 7); g.lineTo(x + 11, y); g.lineTo(x, y + 7); g.closePath(); g.stroke();
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  if (dt > 0) update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener('pointerdown', e => { initAudio(); drop((e.clientX - cx) / R, (e.clientY - cy) / R); });
+addEventListener('pointermove', e => { att.tx = (e.clientX - cx) / R; att.ty = (e.clientY - cy) / R; att.idle = 0; });
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); if (!AC) initAudio(); else { muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.5, AC.currentTime, 0.05); } }
+  if (e.code === 'KeyF') { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+});
+})();
+</script>
+</body>
+</html>

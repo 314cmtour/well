@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>○</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+html,body{margin:0;height:100%;background:#04070b;overflow:hidden;cursor:crosshair}
+canvas{display:block;width:100vw;height:100vh}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const TAU = Math.PI * 2, HP = Math.PI / 2, N = 16, STEP = TAU / N, ROT = 9.6;
+const r0 = 0.2, gp = (1 - r0) / (N - 1);
+const HUES = [18, 42, 168, 204, 276, 338];
+const rnd = (a, b) => a + Math.random() * (b - a);
+let W, H, D, cx, cy, R, px;
+
+function size() {
+  D = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * D; cv.height = H * D;
+  cx = W / 2; cy = H * 0.47; R = Math.min(W, H) * 0.42; px = 1 / R;
+}
+addEventListener('resize', size); size();
+
+/* ---------- 音 ---------- */
+let AC = null, master, dly, revIn, muted = false, trn = 0;
+const drone = [], SEQ = [0, 5, -2, 3], PB = location.hash === '#t' ? 1 : 16;
+const droneF = st => 98 * Math.pow(2, (st + trn) / 12);
+function initAudio() {
+  if (AC) { if (AC.state !== 'running') AC.resume(); return; }
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  master = AC.createGain(); master.gain.value = 0.5;
+  const comp = AC.createDynamicsCompressor();
+  master.connect(comp); comp.connect(AC.destination);
+  dly = AC.createDelay(1); dly.delayTime.value = ROT / N * 0.75;
+  const fb = AC.createGain(); fb.gain.value = 0.38;
+  const lp = AC.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1800;
+  dly.connect(lp); lp.connect(fb); fb.connect(dly);
+  const wet = AC.createGain(); wet.gain.value = 0.3;
+  dly.connect(wet); wet.connect(master);
+  // 残響（水の底の広さ）
+  const len = AC.sampleRate * 3.4 | 0, buf = AC.createBuffer(2, len, AC.sampleRate);
+  for (let ch = 0; ch < 2; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.8); }
+  const rev = AC.createConvolver(); rev.buffer = buf;
+  revIn = AC.createGain(); revIn.gain.value = 0.45; revIn.connect(rev); rev.connect(master);
+  // 持続音（絶えない流れ）
+  const dg = AC.createGain(); dg.gain.value = 0.0001; dg.gain.setTargetAtTime(0.05, AC.currentTime, 3);
+  const dl = AC.createBiquadFilter(); dl.type = 'lowpass'; dl.frequency.value = 420;
+  dl.connect(dg); dg.connect(master); dg.connect(revIn);
+  [0, 7, 12.04].forEach(st => { const o = AC.createOscillator(); o.type = 'triangle'; o.frequency.value = droneF(st); o.connect(dl); o.start(); drone.push({ o, st }); });
+}
+function setChord(i) {
+  trn = SEQ[i];
+  if (AC) drone.forEach(d => d.o.frequency.setTargetAtTime(droneF(d.st), AC.currentTime, 0.8));
+}
+function tone(f, dur, type, vol, f2) {
+  if (!AC || AC.state !== 'running' || muted) return;
+  const t = AC.currentTime, o = AC.createOscillator(), v = AC.createGain(), lp = AC.createBiquadFilter();
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  lp.type = 'lowpass'; lp.frequency.setValueAtTime(Math.min(f * 6, 9000), t);
+  lp.frequency.exponentialRampToValueAtTime(Math.max(f * 1.5, 200), t + dur);
+  v.gain.setValueAtTime(0.0001, t);
+  v.gain.linearRampToValueAtTime(vol, t + 0.008);
+  v.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(lp); lp.connect(v); v.connect(master); v.connect(dly); v.connect(revIn);
+  o.start(t); o.stop(t + dur + 0.05);
+  if (type === 'triangle') {
+    const o2 = AC.createOscillator(), g2 = AC.createGain();
+    o2.type = 'sine'; o2.frequency.value = f * 2.003; g2.gain.value = 0.3;
+    o2.connect(g2); g2.connect(lp); o2.start(t); o2.stop(t + dur + 0.05);
+  }
+}
+const PENT = [0, 3, 5, 7, 10];
+const ringFreq = i => { const k = 15 - i; return 98 * Math.pow(2, (12 * Math.floor(k / 5) + PENT[k % 5] + trn) / 12); };
+
+/* ---------- 立体 ---------- */
+const Dc = 3.4, CZ = -0.36, DP = 0.95;
+// 井戸の壁：外（新しい年）ほど水面に近く、内（古い年）ほど深い
+const zf = r => r >= 1 ? 0 : -DP * Math.pow(Math.min(1, 1 - (r - r0) / (1 - r0)), 1.4);
+let azB = 0.6, az = 0.6, el = 0.95, mx = 0, my = 0, cmx = 0, cmy = 0, topView = false;
+let ca = 1, sa = 0, ce = 0, se = 1, PX = 0, PY = 0, PK = 1;
+function pj(x, y, z) {
+  const X = x * ca - y * sa, Y = x * sa + y * ca, Z = z - CZ, dv = -Y * ce + Z * se;
+  PK = Dc / (Dc - dv); PX = X * PK; PY = -(Y * se + Z * ce) * PK;
+}
+const mv = (x, y, z) => { pj(x, y, z); g.moveTo(PX, PY); };
+const ln = (x, y, z) => { pj(x, y, z); g.lineTo(PX, PY); };
+function unproject(sx, sy) { // 画面の点 → 水面(z=0)の点
+  const Z0 = -CZ, Y = (Dc * Z0 * ce + sy * (Dc - Z0 * se)) / (-sy * ce - Dc * se);
+  const k = Dc / (Dc + Y * ce - Z0 * se), X = sx / k;
+  return [X * ca + Y * sa, -X * sa + Y * ca];
+}
+const SEG = 96, CT = [], ST = [];
+for (let i = 0; i <= SEG; i++) { CT.push(Math.cos(i / SEG * TAU)); ST.push(Math.sin(i / SEG * TAU)); }
+function circle(r, z) { g.beginPath(); mv(r, 0, z); for (let i = 1; i <= SEG; i++) ln(CT[i] * r, ST[i] * r, z); }
+function arcPath(r, z, a0, a1) {
+  const n = Math.max(2, Math.ceil(Math.abs(a1 - a0) / 0.07));
+  g.beginPath();
+  for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; i ? ln(Math.cos(a) * r, Math.sin(a) * r, z) : mv(Math.cos(a) * r, Math.sin(a) * r, z); }
+}
+function band(ra, rb, a0, a1, n) { // 壁に沿った帯
+  g.beginPath();
+  for (let i = 0; i <= n; i++) { const a = a0 + (a1 - a0) * i / n; i ? ln(Math.cos(a) * rb, Math.sin(a) * rb, zf(rb)) : mv(Math.cos(a) * rb, Math.sin(a) * rb, zf(rb)); }
+  for (let i = n; i >= 0; i--) { const a = a0 + (a1 - a0) * i / n; ln(Math.cos(a) * ra, Math.sin(a) * ra, zf(ra)); }
+  g.closePath();
+}
+
+/* ---------- 状態 ---------- */
+let T = 0, ph = 0, stepIdx = -1, beat = 0, bar = -1, periods = 0, wave = null;
+const ripples = [], falls = [], parts = [], clips = new Map(), dust = [], queue = [];
+let nextBurst = 1.2;
+const att = { x: 0, y: 0, z: 0.3, tx: 0, ty: 0, tz: 0.3, tr: [], idle: 9 };
+
+for (let i = 0; i < 300; i++) { const r = Math.sqrt(Math.random()) * 1.25; dust.push({ a: rnd(0, TAU), r, z: zf(r) + Math.pow(Math.random(), 1.6) * 0.75, s: rnd(0, TAU) }); }
+for (let i = 0; i < 26; i++) {
+  const ring = Math.floor(Math.pow(Math.random(), 1.7) * N), step = Math.floor(rnd(0, N));
+  clips.set(ring * N + step, { ring, step, h: HUES[i % 6], born: -99, until: rnd(60, 300), level: 1 + (Math.random() * 2 | 0), flash: 0, fx: 0, fy: 0, fz: 0 });
+}
+
+function mkEel(n, seg, rBase, sp, dir, w, p) {
+  const pts = []; for (let i = 0; i < n; i++) pts.push({ x: rBase, y: i * seg * dir, z: zf(rBase) + 0.1 });
+  return { pts, n, seg, a: p, rBase, sp, dir, w, p, vx: 0, vy: 0 };
+}
+const eels = [mkEel(72, 0.0115, 0.55, 0.13, 1, 0.032, 0.3), mkEel(72, 0.009, 0.8, 0.1, -1, 0.025, 2.4)];
+const elvers = [];
+for (let i = 0; i < 30; i++) {
+  const pts = []; const x = rnd(-1, 1), y = rnd(-1, 1);
+  for (let k = 0; k < 7; k++) pts.push({ x, y, z: -0.2 });
+  elvers.push({ pts, e: i % 2, k: 14 + (i * 7) % 50, s: rnd(0, TAU), o: rnd(0.03, 0.12) });
+}
+
+function drop(x, y) {
+  const h = HUES[Math.random() * 6 | 0];
+  falls.push({ x, y, z: 1.5, h });
+  att.tx = x; att.ty = y; att.tz = 0.04; att.idle = 0;
+}
+function land(f) {
+  ripples.push({ x: f.x, y: f.y, t: T, h: f.h });
+  parts.push({ x: f.x, y: f.y, z: 0, vx: rnd(-0.03, 0.03), vy: rnd(-0.03, 0.03), h: f.h, born: T, life: rnd(14, 26), tr: [], s: rnd(0, 99), car: 0 });
+  tone(ringFreq(Math.random() * 5 | 0) * 2, 0.16, 'sine', 0.035);
+}
+
+function chain(pts, seg) {
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i]; const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z, d = Math.hypot(dx, dy, dz) || 1e-6;
+    b.x = a.x + dx / d * seg; b.y = a.y + dy / d * seg; b.z = a.z + dz / d * seg;
+  }
+}
+
+/* ---------- 更新 ---------- */
+function update(dt) {
+  T += dt;
+  const prev = ph, dph = dt * TAU / ROT;
+  ph = (ph + dph) % TAU;
+  beat *= Math.exp(-dt * 4);
+
+  // 視点：ゆっくり周り、ポインタで覗き込む
+  const ck = 1 - Math.exp(-dt * 2.5);
+  cmx += (mx - cmx) * ck; cmy += (my - cmy) * ck;
+  azB += 0.02 * dt; az = azB + cmx * 0.9;
+  const elT = topView ? HP - 0.0001 : Math.max(0.3, Math.min(1.5, 0.92 + 0.2 * Math.sin(T * 0.05) - cmy * 0.5));
+  el += (elT - el) * ck;
+  ca = Math.cos(az); sa = Math.sin(az); ce = Math.cos(el); se = Math.sin(el);
+
+  const s = Math.floor(ph / STEP);
+  if (s !== stepIdx) {
+    stepIdx = s;
+    if (s === 0) {
+      bar++;
+      if (bar % 4 === 0) setChord((bar / 4 | 0) % 4);
+      if (bar > 0 && bar % PB === 0) { periods++; wave = { t: T }; tone(ringFreq(15) / 2, 4, 'triangle', 0.2); tone(ringFreq(3), 3, 'sine', 0.05); }
+    }
+    const hit = [];
+    clips.forEach(c => { if (c.step === s) { c.flash = 1; hit.push(c); } });
+    hit.sort((a, b) => b.level - a.level).slice(0, 5).forEach(c => tone(ringFreq(c.ring), 1.1, 'triangle', 0.055 + 0.018 * c.level));
+    if (s % 4 === 0) { beat = s === 0 ? 1 : 0.6; tone((s === 0 ? 98 : 73.4) * Math.pow(2, trn / 12), 0.55, 'sine', s === 0 ? 0.22 : 0.12, 40); }
+  }
+
+  // 着想は群れで降る
+  if (T > nextBurst) {
+    const n = Math.random() < 0.45 ? 1 + (Math.random() * 2 | 0) : 3 + (Math.random() * 4 | 0);
+    const a = rnd(0, TAU), r = Math.sqrt(Math.random()) * 1.05, bx = Math.cos(a) * r, by = Math.sin(a) * r;
+    let t = T;
+    for (let k = 0; k < n; k++) { queue.push({ t, x: bx + rnd(-0.2, 0.2), y: by + rnd(-0.2, 0.2) }); t += rnd(0.1, 0.42); }
+    nextBurst = T + rnd(2.5, 9);
+  }
+  for (let i = queue.length - 1; i >= 0; i--) if (queue[i].t <= T) { drop(queue[i].x, queue[i].y); queue.splice(i, 1); }
+  for (let i = falls.length - 1; i >= 0; i--) { const f = falls[i]; f.z -= 2.8 * dt; if (f.z <= 0) { land(f); falls.splice(i, 1); } }
+
+  // うなぎ
+  for (const e of eels) {
+    e.a += e.dir * e.sp * dt;
+    const r = e.rBase + 0.2 * Math.sin(T * 0.13 + e.p) + 0.07 * Math.sin(T * 0.41 + e.p * 2);
+    const hx = Math.cos(e.a) * r, hy = Math.sin(e.a) * r, h = e.pts[0];
+    e.vx = (hx - h.x) / dt; e.vy = (hy - h.y) / dt; h.x = hx; h.y = hy;
+    h.z = zf(r) + 0.12 + 0.07 * Math.sin(T * 0.5 + e.p);
+    chain(e.pts, e.seg);
+  }
+  for (const v of elvers) {
+    const tp = eels[v.e].pts[v.k], h = v.pts[0];
+    const tx = tp.x + Math.cos(T * 0.9 + v.s) * v.o, ty = tp.y + Math.sin(T * 1.1 + v.s * 1.7) * v.o, tz = tp.z + Math.sin(T * 0.7 + v.s * 2.3) * v.o;
+    const k = 1 - Math.exp(-dt * 1.4);
+    h.x += (tx - h.x) * k; h.y += (ty - h.y) * k; h.z += (tz - h.z) * k;
+    chain(v.pts, 0.007);
+  }
+
+  // 着想の粒：水面から壁へ沈みながら漂う
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i], age = T - p.born;
+    p.vx += (Math.sin(T * 1.3 + p.s * 7) + Math.sin(T * 2.9 + p.s * 3)) * 0.03 * dt - p.y * 0.012 * dt;
+    p.vy += (Math.cos(T * 1.1 + p.s * 5) + Math.sin(T * 2.3 + p.s * 2)) * 0.03 * dt + p.x * 0.012 * dt;
+    p.car *= Math.exp(-dt * 1.5);
+    for (const e of eels) for (let k = 0; k < e.n; k += 6) {
+      const q = e.pts[k];
+      if (Math.hypot(q.x - p.x, q.y - p.y, q.z - p.z) < 0.1) {
+        const b = 1 - Math.exp(-dt * 3);
+        p.vx += (e.vx * 0.9 - p.vx) * b; p.vy += (e.vy * 0.9 - p.vy) * b;
+        p.car = 1; p.life += dt * 0.8; break;
+      }
+    }
+    const dmp = Math.exp(-dt * 0.8); p.vx *= dmp; p.vy *= dmp;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    const rr = Math.hypot(p.x, p.y);
+    p.z += (zf(rr) + 0.03 - p.z) * (1 - Math.exp(-dt * 0.3));
+    p.tr.push(p.x, p.y, p.z); if (p.tr.length > 42) p.tr.splice(0, 3);
+
+    const pp = (Math.atan2(p.y, p.x) + HP + TAU) % TAU;
+    const crossed = ((pp - prev + TAU) % TAU) < dph;
+    if (crossed && age > 2.5 && rr > r0 - gp / 2 && rr < 1 + gp / 2 && Math.random() < (p.car > 0.3 ? 0.75 : 0.28)) {
+      const ring = Math.max(0, Math.min(N - 1, Math.round((rr - r0) / gp))), step = Math.floor(pp / STEP) % N, key = ring * N + step;
+      const c = clips.get(key);
+      if (c) { c.level = Math.min(c.level + 1, 4); c.until += 60; c.flash = 1; c.born = T; c.fx = p.x; c.fy = p.y; c.fz = p.z; }
+      else clips.set(key, { ring, step, h: p.h, born: T, until: T + rnd(150, 320), level: 1, flash: 1, fx: p.x, fy: p.y, fz: p.z });
+      tone(ringFreq(ring) * 2, 0.25, 'sine', 0.06);
+      parts.splice(i, 1); continue;
+    }
+    if (age > p.life) parts.splice(i, 1);
+  }
+
+  const wr = wave ? (T - wave.t) * 0.45 : -1;
+  if (wave && wr > 1.5) wave = null;
+  clips.forEach((c, k) => {
+    c.flash *= Math.exp(-dt * 5);
+    if (wr > 0 && Math.abs(r0 + c.ring * gp - wr) < gp * 0.6) c.flash = Math.max(c.flash, 0.9);
+    if (T > c.until) clips.delete(k);
+  });
+  for (let i = ripples.length - 1; i >= 0; i--) if (T - ripples[i].t > 3.6) ripples.splice(i, 1);
+  for (const d of dust) d.a += 0.004 * dt;
+
+  // 注意の光：新しい雫へ跳ぶ
+  att.idle += dt;
+  if (att.idle > 3.5) { att.tx = Math.cos(T * 0.23) * 0.35; att.ty = Math.sin(T * 0.31) * 0.35; att.tz = 0.25 + 0.1 * Math.sin(T * 0.4); }
+  const k = 1 - Math.exp(-dt * (att.idle > 3.5 ? 0.6 : 10));
+  att.x += (att.tx - att.x) * k; att.y += (att.ty - att.y) * k; att.z += (att.tz - att.z) * k;
+  att.tr.push(att.x, att.y, att.z); if (att.tr.length > 135) att.tr.splice(0, 3);
+}
+
+/* ---------- 描画 ---------- */
+const sinceSweep = (x, y) => (ph - (Math.atan2(y, x) + HP + TAU) % TAU + TAU) % TAU;
+
+function drawEel(e) {
+  const SX = [], SY = [], SK = [], SS = [];
+  for (let i = 0; i < e.n; i++) {
+    const a = e.pts[Math.max(0, i - 1)], b = e.pts[Math.min(e.n - 1, i + 1)], q = e.pts[i];
+    let nx = -(b.y - a.y), ny = b.x - a.x; const d = Math.hypot(nx, ny) || 1e-6; nx /= d; ny /= d;
+    const u = i / (e.n - 1), amp = e.w * 0.55 * (0.15 + u) * Math.sin(i * 0.33 - T * 3.4 + e.p);
+    const x = q.x + nx * amp, y = q.y + ny * amp;
+    pj(x, y, q.z); SX.push(PX); SY.push(PY); SK.push(PK); SS.push(sinceSweep(x, y));
+  }
+  g.lineCap = 'round';
+  for (let pass = 0; pass < 2; pass++) {
+    g.strokeStyle = 'rgba(27,46,58,0.95)';
+    for (let i = 0; i < e.n - 1; i++) {
+      const u = i / (e.n - 1);
+      const w = e.w * SK[i] * (u < 0.06 ? 0.62 + u / 0.06 * 0.38 : 1 - Math.pow((u - 0.06) / 0.94, 1.5) * 0.9);
+      g.lineWidth = pass ? w * 0.26 : w;
+      if (pass) g.strokeStyle = `rgba(150,196,204,${(0.16 + 0.6 * Math.exp(-SS[i] * 2.2)).toFixed(3)})`;
+      g.beginPath(); g.moveTo(SX[i], SY[i]); g.lineTo(SX[i + 1], SY[i + 1]); g.stroke();
+    }
+  }
+}
+
+function draw() {
+  g.setTransform(D, 0, 0, D, 0, 0);
+  g.globalCompositeOperation = 'source-over';
+  g.fillStyle = '#04070b'; g.fillRect(0, 0, W, H);
+  g.setTransform(D * R, 0, 0, D * R, D * cx, D * cy);
+  const big = Math.hypot(W, H) / R;
+  const sa_ = ph - HP, cs = Math.cos(sa_), sn = Math.sin(sa_);
+
+  let gr = g.createRadialGradient(0, 0, 0, 0, 0, 1.5);
+  gr.addColorStop(0, 'rgba(18,34,48,0.7)'); gr.addColorStop(1, 'rgba(4,7,11,0)');
+  g.fillStyle = gr; g.fillRect(-big, -big, big * 2, big * 2);
+
+  // 深みを泳ぐもの
+  g.lineCap = 'round'; g.strokeStyle = 'rgba(70,104,118,0.55)';
+  for (const v of elvers) { g.beginPath(); mv(v.pts[0].x, v.pts[0].y, v.pts[0].z); g.lineWidth = 0.0048 * PK; for (let i = 1; i < 7; i++) ln(v.pts[i].x, v.pts[i].y, v.pts[i].z); g.stroke(); }
+  drawEel(eels[1]); drawEel(eels[0]);
+
+  // 年輪（深さを持つ）と経線
+  g.lineCap = 'butt'; g.lineWidth = px;
+  for (let i = 0; i < N; i++) {
+    const r = r0 + i * gp;
+    g.strokeStyle = `rgba(150,182,194,${(0.06 + 0.05 * i / N).toFixed(3)})`;
+    circle(r, zf(r)); g.stroke();
+  }
+  g.strokeStyle = 'rgba(150,182,194,0.04)';
+  for (let i = 0; i < N; i++) {
+    const a = i * STEP - HP, c = Math.cos(a), s = Math.sin(a);
+    g.beginPath(); for (let j = 0; j <= 15; j++) { const r = r0 + j * gp; j ? ln(c * r, s * r, zf(r)) : mv(c * r, s * r, zf(r)); } g.stroke();
+  }
+  // 水面の縁と、立ち上がる目盛り
+  g.strokeStyle = 'rgba(150,182,194,0.16)'; circle(1 + gp * 1.55, 0); g.stroke();
+  for (let i = 0; i < N; i++) {
+    const a = i * STEP - HP, c = Math.cos(a), s = Math.sin(a), b = 1 + gp * 1.55, l = i % 4 ? 0.03 : 0.08;
+    g.strokeStyle = i % 4 ? 'rgba(150,182,194,0.3)' : 'rgba(200,220,228,0.55)';
+    g.beginPath(); mv(c * b, s * b, 0); ln(c * b, s * b, l); g.stroke();
+  }
+  // 今期の輪・閉じた期の印・期末の波
+  const pf = ((Math.max(bar, 0) % PB) + ph / TAU) / PB;
+  g.strokeStyle = 'rgba(232,170,92,0.55)'; g.lineWidth = px * 1.5;
+  arcPath(1 + gp, 0, -HP, -HP + pf * TAU); g.stroke();
+  g.strokeStyle = 'rgba(232,170,92,0.8)'; g.lineWidth = px * 2;
+  for (let i = 0; i < Math.min(periods, 16); i++) { const a = i * STEP - HP, b = 1 + gp * 2.5, c = Math.cos(a) * b, s = Math.sin(a) * b; g.beginPath(); mv(c, s, 0); ln(c, s, 0.05); g.stroke(); }
+  if (wave) {
+    const wr = (T - wave.t) * 0.45;
+    g.strokeStyle = `rgba(255,190,110,${(0.6 * Math.max(0, 1 - wr / 1.5)).toFixed(3)})`; g.lineWidth = px * 2;
+    circle(wr, zf(wr)); g.stroke();
+  }
+
+  g.globalCompositeOperation = 'lighter';
+
+  // 掃引の残光（壁をなでる扇）
+  for (let j = 0; j < 12; j++) {
+    g.fillStyle = `rgba(150,200,215,${(0.075 * (1 - j / 12)).toFixed(3)})`;
+    const a1 = sa_ - j * 0.066, a0 = a1 - 0.066;
+    g.beginPath();
+    for (let q = 0; q <= 6; q++) { const r = r0 - gp + (1 + 2 * gp - r0) * q / 6; q ? ln(Math.cos(a1) * r, Math.sin(a1) * r, zf(r)) : mv(Math.cos(a1) * r, Math.sin(a1) * r, zf(r)); }
+    for (let q = 6; q >= 0; q--) { const r = r0 - gp + (1 + 2 * gp - r0) * q / 6; ln(Math.cos(a0) * r, Math.sin(a0) * r, zf(r)); }
+    g.fill();
+  }
+
+  // 蓄光の粉（水の中に浮く）
+  for (const d of dust) {
+    const pa = ((d.a % TAU) + TAU) % TAU, since = (ph - pa + TAU) % TAU;
+    const al = 0.05 + 0.6 * Math.exp(-since * 2.4) + 0.03 * Math.sin(T * 0.8 + d.s);
+    const a = pa - HP; pj(Math.cos(a) * d.r, Math.sin(a) * d.r, d.z);
+    const q = px * 1.4 * PK;
+    g.fillStyle = `rgba(190,225,215,${al.toFixed(3)})`; g.fillRect(PX - q / 2, PY - q / 2, q, q);
+  }
+
+  // 炉（井戸の底）と光の柱
+  pj(0, 0, -DP); const hx = PX, hy = PY, cr = r0 * 0.95 * PK;
+  gr = g.createRadialGradient(hx, hy, 0, hx, hy, cr);
+  gr.addColorStop(0, `rgba(255,170,80,${0.2 + 0.4 * beat})`); gr.addColorStop(0.5, `rgba(220,90,30,${0.07 + 0.14 * beat})`); gr.addColorStop(1, 'rgba(200,60,20,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(hx, hy, cr, 0, TAU); g.fill();
+  pj(0, 0, 0.55);
+  gr = g.createLinearGradient(hx, hy, PX, PY);
+  gr.addColorStop(0, `rgba(255,170,90,${0.1 + 0.3 * beat})`); gr.addColorStop(1, 'rgba(255,170,90,0)');
+  g.strokeStyle = gr; g.lineCap = 'round'; g.lineWidth = px * (5 + 6 * beat);
+  g.beginPath(); g.moveTo(hx, hy); g.lineTo(PX, PY); g.stroke();
+
+  // 定着した着想（クリップ）
+  g.lineCap = 'butt';
+  clips.forEach(c => {
+    const r = r0 + c.ring * gp, a0 = c.step * STEP - HP, pad = px * 1.6 / r;
+    const fade = Math.min(1, (c.until - T) / 10), grow = Math.min(1, (T - c.born) / 0.35);
+    const hw = gp * (0.2 + 0.03 * c.level) * (0.3 + 0.7 * grow);
+    const al = (0.3 + 0.07 * c.level + 0.55 * c.flash) * fade;
+    g.fillStyle = `hsla(${c.h},${55 + 25 * c.flash}%,${46 + 26 * c.flash}%,${al.toFixed(3)})`;
+    band(r - hw, r + hw, a0 + pad, a0 + STEP - pad, 4); g.fill();
+    if (c.flash > 0.05) {
+      g.fillStyle = `hsla(${c.h},80%,60%,${(0.22 * c.flash * fade).toFixed(3)})`;
+      band(r - gp * 0.62, r + gp * 0.62, a0, a0 + STEP, 4); g.fill();
+    }
+    const t = T - c.born;
+    if (t < 0.6) {
+      const am = a0 + STEP / 2;
+      g.strokeStyle = `hsla(${c.h},80%,75%,${(0.7 * (1 - t / 0.6)).toFixed(3)})`; g.lineWidth = px;
+      g.beginPath(); mv(c.fx, c.fy, c.fz); ln(Math.cos(am) * r, Math.sin(am) * r, zf(r)); g.stroke();
+    }
+  });
+
+  // 水面の波紋
+  for (const w of ripples) {
+    const age = T - w.t, f = 1 - age / 3.6;
+    g.lineWidth = px * 1.2;
+    for (let k = 0; k < 2; k++) {
+      const rr = age * 0.11 - k * 0.035; if (rr <= 0) continue;
+      g.strokeStyle = `hsla(${w.h},70%,72%,${(f * f * (k ? 0.22 : 0.5)).toFixed(3)})`;
+      g.beginPath(); for (let i = 0; i <= 32; i++) { const a = i / 32 * TAU; i ? ln(w.x + Math.cos(a) * rr, w.y + Math.sin(a) * rr, 0) : mv(w.x + rr, w.y, 0); } g.stroke();
+    }
+  }
+
+  // 降ってくる雫
+  g.lineCap = 'round';
+  for (const f of falls) {
+    pj(f.x, f.y, f.z + 0.22); const x1 = PX, y1 = PY; pj(f.x, f.y, f.z);
+    gr = g.createLinearGradient(x1, y1, PX, PY);
+    gr.addColorStop(0, `hsla(${f.h},85%,70%,0)`); gr.addColorStop(1, `hsla(${f.h},90%,76%,0.95)`);
+    g.strokeStyle = gr; g.lineWidth = px * 2 * PK;
+    g.beginPath(); g.moveTo(x1, y1); g.lineTo(PX, PY); g.stroke();
+  }
+
+  // 漂う着想
+  for (const p of parts) {
+    const age = T - p.born, al = Math.min(1, age / 0.5) * Math.min(1, (p.life - age) / 4);
+    if (al <= 0) continue;
+    g.strokeStyle = `hsla(${p.h},85%,65%,${(al * 0.3).toFixed(3)})`; g.lineWidth = px * 1.2;
+    g.beginPath(); mv(p.tr[0], p.tr[1], p.tr[2]); for (let i = 3; i < p.tr.length; i += 3) ln(p.tr[i], p.tr[i + 1], p.tr[i + 2]); g.stroke();
+    pj(p.x, p.y, p.z);
+    g.fillStyle = `hsla(${p.h},85%,62%,${(al * 0.16).toFixed(3)})`; g.beginPath(); g.arc(PX, PY, px * (7 + 4 * p.car) * PK, 0, TAU); g.fill();
+    g.fillStyle = `hsla(${p.h},90%,74%,${al.toFixed(3)})`; g.beginPath(); g.arc(PX, PY, px * 2.1 * PK, 0, TAU); g.fill();
+  }
+
+  // 掃引線（壁を這い、縁で立ち上がる）
+  g.strokeStyle = 'rgba(225,240,245,0.6)'; g.lineWidth = px;
+  g.beginPath();
+  for (let q = 0; q <= 16; q++) { const r = r0 - gp + (1 + 2.5 * gp - r0) * q / 16; q ? ln(cs * r, sn * r, zf(r)) : mv(cs * r, sn * r, zf(r)); }
+  ln(cs * (1 + gp * 1.55), sn * (1 + gp * 1.55), 0.16); g.stroke();
+
+  // 注意の光と糸
+  const tr = att.tr, n = tr.length / 3;
+  g.lineWidth = px * 0.9;
+  pj(tr[0], tr[1], tr[2]);
+  for (let i = 1; i < n; i++) {
+    const x0 = PX, y0 = PY; pj(tr[i * 3], tr[i * 3 + 1], tr[i * 3 + 2]);
+    g.strokeStyle = `rgba(235,240,255,${(0.35 * i / n).toFixed(3)})`;
+    g.beginPath(); g.moveTo(x0, y0); g.lineTo(PX, PY); g.stroke();
+  }
+  pj(att.x, att.y, att.z); const ar = 0.05 * PK;
+  gr = g.createRadialGradient(PX, PY, 0, PX, PY, ar);
+  gr.addColorStop(0, 'rgba(255,255,255,0.9)'); gr.addColorStop(0.15, 'rgba(230,240,255,0.3)'); gr.addColorStop(1, 'rgba(200,220,255,0)');
+  g.fillStyle = gr; g.beginPath(); g.arc(PX, PY, ar, 0, TAU); g.fill();
+
+  // 周辺減光
+  g.globalCompositeOperation = 'source-over';
+  gr = g.createRadialGradient(0, 0, 1.1, 0, 0, Math.max(1.9, big * 0.55));
+  gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,0.7)');
+  g.fillStyle = gr; g.fillRect(-big, -big, big * 2, big * 2);
+
+  // 音が眠っている印
+  if (!AC || AC.state !== 'running' || muted) {
+    g.setTransform(D, 0, 0, D, 0, 0);
+    const x = W - 34, y = H - 30;
+    g.strokeStyle = `rgba(200,220,228,${(0.3 + 0.25 * Math.sin(T * 2.4)).toFixed(3)})`; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(x, y - 7); g.lineTo(x + 11, y); g.lineTo(x, y + 7); g.closePath(); g.stroke();
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  if (dt > 0) update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+addEventListener('pointermove', e => { mx = (e.clientX / W - 0.5) * 2; my = (e.clientY / H - 0.5) * 2; });
+addEventListener('pointerdown', e => {
+  initAudio();
+  const p = unproject((e.clientX - cx) / R, (e.clientY - cy) / R), d = Math.hypot(p[0], p[1]);
+  if (isFinite(d)) { const k = d > 1.3 ? 1.3 / d : 1; drop(p[0] * k, p[1] * k); }
+});
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); if (!AC) initAudio(); else { muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.5, AC.currentTime, 0.05); } }
+  if (e.code === 'KeyF') { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+  if (e.code === 'KeyT') topView = !topView;
+});
+})();
+</script>
+</body>
+</html>
