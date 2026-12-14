@@ -507,24 +507,110 @@ function scene() {
   }
 }
 
+/* ---------- 設定（上下に軽くうなずくと開く） ---------- */
+const PXMM = 6.04; // iPhoneの画面で1mmあたりのおよその点数
+let sep = 0; try { sep = parseFloat(localStorage.getItem('well.sep')) || 0; } catch (e) {}
+const sepPx = () => Math.max(W * 0.3, Math.min(W * 0.7, sep || W / 2)); // 左右の像の中心どうしの距離
+const menu = { open: false, cx: 0.7, cy: 0, dx: 1, dy: 0, hover: -1, dwell: 0, u: 0, v: 0, hit: false };
+const BTN = [{ u: -0.27, v: 0, w: 0.12, h: 0.12, t: '−', d: -2 }, { u: 0.27, v: 0, w: 0.12, h: 0.12, t: '＋', d: 2 }, { u: 0, v: -0.17, w: 0.11, h: 0.085, t: '×', d: 0 }];
+function toggleMenu() {
+  menu.open = !menu.open;
+  if (menu.open) { // 今向いている方向の正面に、目の高さで置く
+    const fx = -m02, fy = m22, h = Math.hypot(fx, fy);
+    if (h > 0.2) { menu.dx = fx / h; menu.dy = fy / h; }
+    menu.cx = menu.dx * 0.7; menu.cy = menu.dy * 0.7; menu.hover = -1; menu.dwell = 0;
+    tone(880, 0.2, 'sine', 0.08);
+  } else tone(587, 0.2, 'sine', 0.08);
+}
+function press(i) {
+  const b = BTN[i];
+  if (b.d) { sep = Math.max(W * 0.3, Math.min(W * 0.7, Math.round(sepPx() + b.d))); try { localStorage.setItem('well.sep', sep); } catch (e) {} tone(1175, 0.08, 'sine', 0.06); }
+  else toggleMenu();
+}
+function menuUpdate(dt) { // 視線が当たっているボタンを、見つめ続けると押す
+  const fx = -m02, fy = m22, fz = -m12, den = fx * menu.dx + fy * menu.dy; let hov = -1; menu.hit = false;
+  if (den > 0.2) {
+    const t = 0.7 / den, qx_ = fx * t - menu.cx, qy_ = fy * t - menu.cy;
+    menu.u = qx_ * menu.dy - qy_ * menu.dx; menu.v = fz * t; menu.hit = true;
+    for (let i = 0; i < BTN.length; i++) { const b = BTN[i]; if (Math.abs(menu.u - b.u) < b.w / 2 + 0.02 && Math.abs(menu.v - b.v) < b.h / 2 + 0.02) hov = i; }
+  }
+  if (hov !== menu.hover) { menu.hover = hov; menu.dwell = 0; }
+  else if (hov >= 0) { menu.dwell += dt / 0.9; if (menu.dwell >= 1) { const rpt = BTN[hov].d; press(hov); menu.dwell = rpt ? 0.5 : 0; } }
+}
+let wqx = 0, wqy = 0, wqz = 0;
+function wq(u, v) { wqx = menu.cx + menu.dy * u; wqy = menu.cy - menu.dx * u; wqz = EZ + v; }
+function quad(u, v, w, h, line) {
+  const c = [[u - w / 2, v - h / 2], [u + w / 2, v - h / 2], [u + w / 2, v + h / 2], [u - w / 2, v + h / 2]];
+  if (line) { pb(); for (let i = 0; i <= 4; i++) { wq(c[i % 4][0], c[i % 4][1]); pt(wqx, wqy, wqz); } g.stroke(); }
+  else { for (let i = 0; i < 4; i++) { wq(c[i][0], c[i][1]); fv(wqx, wqy, wqz); } fpoly(); }
+}
+function label(str, u, v, hWorld, color) {
+  wq(u, v); if (!sp(wqx, wqy, wqz)) return;
+  g.font = `${Math.max(8, hWorld * SK).toFixed(1)}px -apple-system,"Hiragino Sans","Helvetica Neue",sans-serif`;
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = color; g.fillText(str, SX, SY);
+}
+function menuDraw() {
+  g.globalCompositeOperation = 'source-over'; g.lineCap = 'butt';
+  g.fillStyle = 'rgba(0,0,0,0.5)'; g.fillRect(-W, -H, W * 2, H * 2);
+  g.fillStyle = 'rgba(8,14,20,0.94)'; quad(0, -0.02, 0.8, 0.48);
+  g.strokeStyle = 'rgba(150,182,194,0.55)'; g.lineWidth = 1; quad(0, -0.02, 0.8, 0.48, true);
+  label('目はば', 0, 0.15, 0.042, 'rgba(200,220,228,0.9)');
+  label(`約 ${(sepPx() / PXMM).toFixed(1)} mm`, 0, 0, 0.046, 'rgba(255,255,255,0.95)');
+  for (let i = 0; i < BTN.length; i++) {
+    const b = BTN[i], on = menu.hover === i;
+    g.fillStyle = on ? 'rgba(232,170,92,0.4)' : 'rgba(150,182,194,0.14)'; quad(b.u, b.v, b.w, b.h);
+    g.strokeStyle = on ? 'rgba(232,170,92,0.95)' : 'rgba(150,182,194,0.6)'; g.lineWidth = on ? 2 : 1; quad(b.u, b.v, b.w, b.h, true);
+    label(b.t, b.u, b.v, 0.06, 'rgba(255,255,255,0.95)');
+  }
+  if (menu.hit) { // 視線の点と、押すまでの輪
+    wq(menu.u, menu.v);
+    if (sp(wqx, wqy, wqz)) {
+      g.fillStyle = 'rgba(255,255,255,0.95)'; g.beginPath(); g.arc(SX, SY, Math.max(1.5, 0.006 * SK), 0, TAU); g.fill();
+      if (menu.hover >= 0) { g.strokeStyle = 'rgba(232,170,92,0.95)'; g.lineWidth = 2.5; g.beginPath(); g.arc(SX, SY, Math.max(6, 0.024 * SK), -HP, -HP + TAU * Math.min(1, menu.dwell)); g.stroke(); }
+    }
+  }
+  // 目はばの目安：左右の像の中心に立つ線（力まず1本に重なる位置が合っている）
+  g.strokeStyle = 'rgba(232,170,92,0.75)'; g.lineWidth = 1.5;
+  g.beginPath(); g.moveTo(0, -H * 0.34); g.lineTo(0, -H * 0.22); g.moveTo(0, H * 0.22); g.lineTo(0, H * 0.34); g.stroke();
+}
+// うなずきの検出：1.3秒のうちに上下の向きが3回切り替わったら開閉する
+let nodRef = null, nodDir = 0, nodYaw = 0, nodCool = 0; const nodT = [];
+function nod(now) {
+  if (!hasGyro) return;
+  const p = Math.asin(Math.max(-1, Math.min(1, -m12))), yaw = Math.atan2(m22, -m02), TH = 0.07;
+  if (nodRef === null) { nodRef = p; return; }
+  let sw = false;
+  if (nodDir >= 0 && p < nodRef - TH) { nodDir = -1; sw = true; }
+  else if (nodDir <= 0 && p > nodRef + TH) { nodDir = 1; sw = true; }
+  else if ((nodDir > 0 && p > nodRef) || (nodDir < 0 && p < nodRef)) nodRef = p;
+  if (sw) { nodRef = p; if (!nodT.length) nodYaw = yaw; nodT.push(now); }
+  while (nodT.length && now - nodT[0] > 1300) nodT.shift();
+  if (nodT.length >= 3) {
+    let dy = Math.abs(yaw - nodYaw); if (dy > Math.PI) dy = TAU - dy;
+    nodT.length = 0;
+    if (dy < 0.3 && now > nodCool) { nodCool = now + 1500; toggleMenu(); } // 横に振り向いただけのときは開かない
+  }
+}
+
 let last = performance.now();
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.05); last = now;
   if (dt > 0) update(dt);
-  orient();
+  orient(); nod(now); if (menu.open) menuUpdate(dt);
   g.setTransform(D, 0, 0, D, 0, 0);
   g.globalCompositeOperation = 'source-over';
   g.fillStyle = '#03060a'; g.fillRect(0, 0, W, H);
   const hw = W / 2; f = (hw / 2) / Math.tan(FOV / 2);
   for (let e = -1; e <= 1; e += 2) { // 左目・右目
     const ox = e < 0 ? 0 : hw;
-    g.save(); g.beginPath(); g.rect(ox, 0, hw, H); g.clip(); g.translate(ox + hw / 2, H / 2);
+    g.save(); g.beginPath(); g.rect(ox, 0, hw, H); g.clip(); g.translate(W / 2 + e * sepPx() / 2, H / 2);
     ex = m00 * IPD / 2 * e; ey = EZ + m10 * IPD / 2 * e; ez = m20 * IPD / 2 * e;
     scene();
+    if (menu.open) menuDraw();
     g.globalCompositeOperation = 'source-over';
     const vr = Math.min(hw, H) / 2, vg = g.createRadialGradient(0, 0, vr * 0.82, 0, 0, vr * 1.12);
     vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,1)');
-    g.fillStyle = vg; g.fillRect(-hw / 2, -H / 2, hw, H);
+    g.fillStyle = vg; g.fillRect(-W, -H, W * 2, H * 2);
     if (!started || !AC || AC.state !== 'running') { // 触れて始める印（音が眠っているときも出る）
       g.strokeStyle = `rgba(220,235,240,${(0.55 + 0.35 * Math.sin(T * 2.4)).toFixed(3)})`; g.lineWidth = 1.5;
       g.beginPath(); g.moveTo(-9, -13); g.lineTo(13, 0); g.lineTo(-9, 13); g.closePath(); g.stroke();
@@ -575,13 +661,14 @@ function tap(e) {
   askGyro();                                   // 許可は何よりも先に（音の準備でつまずいても届くように）
   try { initAudio(); } catch (err) {}
   if (!started) { start(); return; }
+  if (menu.open) { if (menu.hover >= 0) { press(menu.hover); menu.dwell = 0; } return; }
   gazeDrop();
 }
 cv.addEventListener('touchend', tap, { passive: true });
 cv.addEventListener('click', tap);
 addEventListener('pointermove', e => { if (!hasGyro) { lookYaw = -(e.clientX / W - 0.5) * TAU; lookPitch = -(e.clientY / H - 0.5) * 2.6; } });
 document.addEventListener('visibilitychange', () => { if (started && document.visibilityState === 'visible') { keepAwake(); if (AC) AC.resume(); } });
-addEventListener('keydown', e => { if (e.code === 'KeyF') { (document.fullscreenElement || document.webkitFullscreenElement) ? (document.exitFullscreen || document.webkitExitFullscreen).call(document) : goFull(); } if (e.code === 'Space' && AC) { e.preventDefault(); muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.5, AC.currentTime, 0.05); } });
+addEventListener('keydown', e => { if (e.code === 'KeyM') toggleMenu(); if (e.code === 'KeyF') { (document.fullscreenElement || document.webkitFullscreenElement) ? (document.exitFullscreen || document.webkitExitFullscreen).call(document) : goFull(); } if (e.code === 'Space' && AC) { e.preventDefault(); muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.5, AC.currentTime, 0.05); } });
 })();
 </script>
 </body>
