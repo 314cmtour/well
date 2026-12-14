@@ -573,22 +573,22 @@ function menuDraw() {
   g.strokeStyle = 'rgba(232,170,92,0.75)'; g.lineWidth = 1.5;
   g.beginPath(); g.moveTo(0, -H * 0.34); g.lineTo(0, -H * 0.22); g.moveTo(0, H * 0.22); g.lineTo(0, H * 0.34); g.stroke();
 }
-// うなずきの検出：1.3秒のうちに上下の向きが3回切り替わったら開閉する
+// うなずきの検出：1.7秒のうちに上下の向きが3回切り替わったら開閉する（1回の振れは約2.3度で足りる）
 let nodRef = null, nodDir = 0, nodYaw = 0, nodCool = 0; const nodT = [];
 function nod(now) {
   if (!hasGyro) return;
-  const p = Math.asin(Math.max(-1, Math.min(1, -m12))), yaw = Math.atan2(m22, -m02), TH = 0.07;
+  const p = Math.asin(Math.max(-1, Math.min(1, -m12))), yaw = Math.atan2(m22, -m02), TH = 0.04;
   if (nodRef === null) { nodRef = p; return; }
   let sw = false;
   if (nodDir >= 0 && p < nodRef - TH) { nodDir = -1; sw = true; }
   else if (nodDir <= 0 && p > nodRef + TH) { nodDir = 1; sw = true; }
   else if ((nodDir > 0 && p > nodRef) || (nodDir < 0 && p < nodRef)) nodRef = p;
   if (sw) { nodRef = p; if (!nodT.length) nodYaw = yaw; nodT.push(now); }
-  while (nodT.length && now - nodT[0] > 1300) nodT.shift();
+  while (nodT.length && now - nodT[0] > 1700) nodT.shift();
   if (nodT.length >= 3) {
     let dy = Math.abs(yaw - nodYaw); if (dy > Math.PI) dy = TAU - dy;
     nodT.length = 0;
-    if (dy < 0.3 && now > nodCool) { nodCool = now + 1500; toggleMenu(); } // 横に振り向いただけのときは開かない
+    if (dy < 0.35 && now > nodCool) { nodCool = now + 1500; toggleMenu(); } // 横に振り向いただけのときは開かない
   }
 }
 
