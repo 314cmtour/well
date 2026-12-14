@@ -8,7 +8,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <style>
-html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;cursor:pointer;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 canvas{display:block;position:fixed;left:0;top:0;width:100vw;height:100vh;height:100dvh}
 </style>
 </head>
@@ -529,6 +529,12 @@ function frame(now) {
       g.strokeStyle = `rgba(220,235,240,${(0.55 + 0.35 * Math.sin(T * 2.4)).toFixed(3)})`; g.lineWidth = 1.5;
       g.beginPath(); g.moveTo(-9, -13); g.lineTo(13, 0); g.lineTo(-9, 13); g.closePath(); g.stroke();
     }
+    if (started && !hasGyro && 'ontouchstart' in window) { // 向きがまだ届いていない印（○＝待ち、×＝拒否）
+      g.strokeStyle = 'rgba(232,170,92,0.8)'; g.lineWidth = 1.5; g.beginPath();
+      if (gyroState === 'denied' || gyroState === 'error') { g.moveTo(-8, 22); g.lineTo(8, 38); g.moveTo(8, 22); g.lineTo(-8, 38); }
+      else g.arc(0, 30, 8, 0, TAU);
+      g.stroke();
+    }
     g.restore();
   }
   requestAnimationFrame(frame);
@@ -538,12 +544,18 @@ requestAnimationFrame(frame);
 /* ---------- 始める・触れる ---------- */
 let lock = null;
 function keepAwake() { if (navigator.wakeLock) navigator.wakeLock.request('screen').then(l => { lock = l; }).catch(() => {}); }
+let gyroAdded = false, gyroState = '';
+function askGyro() { // 触れた瞬間に、まず最初に向きの許可を取る
+  if (hasGyro) return;
+  const add = () => { if (gyroAdded) return; gyroAdded = true; addEventListener('deviceorientation', ev => { if (ev.beta == null) return; hasGyro = true; gA = ev.alpha || 0; gB = ev.beta; gG = ev.gamma || 0; }); };
+  const DO = window.DeviceOrientationEvent;
+  try {
+    if (DO && typeof DO.requestPermission === 'function') DO.requestPermission().then(st => { gyroState = st; if (st === 'granted') add(); }).catch(() => { gyroState = 'error'; });
+    else add();
+  } catch (e) { gyroState = 'error'; }
+}
 function start() {
-  started = true; initAudio(); keepAwake();
-  const add = () => addEventListener('deviceorientation', ev => { if (ev.beta == null) return; hasGyro = true; gA = ev.alpha || 0; gB = ev.beta; gG = ev.gamma || 0; });
-  if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function')
-    DeviceOrientationEvent.requestPermission().then(st => { if (st === 'granted') add(); }).catch(() => {});
-  else add();
+  started = true; keepAwake();
   if ('ontouchstart' in window) goFull();
 }
 function goFull() { // 全画面（対応している端末だけ）
@@ -557,8 +569,16 @@ function gazeDrop() { // 見つめている先に雫を落とす
   const d = Math.hypot(x, y); if (d > 1.2) { x *= 1.2 / d; y *= 1.2 / d; }
   drop(x, y);
 }
-addEventListener('click', () => { if (!started) { start(); return; } initAudio(); gazeDrop(); });
-addEventListener('touchend', () => { if (started) initAudio(); }, { passive: true });
+let lastTap = 0;
+function tap(e) {
+  const now = performance.now(); if (now - lastTap < 450) return; lastTap = now;
+  askGyro();                                   // 許可は何よりも先に（音の準備でつまずいても届くように）
+  try { initAudio(); } catch (err) {}
+  if (!started) { start(); return; }
+  gazeDrop();
+}
+cv.addEventListener('touchend', tap, { passive: true });
+cv.addEventListener('click', tap);
 addEventListener('pointermove', e => { if (!hasGyro) { lookYaw = -(e.clientX / W - 0.5) * TAU; lookPitch = -(e.clientY / H - 0.5) * 2.6; } });
 document.addEventListener('visibilitychange', () => { if (started && document.visibilityState === 'visible') { keepAwake(); if (AC) AC.resume(); } });
 addEventListener('keydown', e => { if (e.code === 'KeyF') { (document.fullscreenElement || document.webkitFullscreenElement) ? (document.exitFullscreen || document.webkitExitFullscreen).call(document) : goFull(); } if (e.code === 'Space' && AC) { e.preventDefault(); muted = !muted; master.gain.setTargetAtTime(muted ? 0 : 0.5, AC.currentTime, 0.05); } });
